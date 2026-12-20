@@ -1,0 +1,215 @@
+Endpoint Verification is the native helper that lets Google's Endpoint
+Verification Chrome extension report device attributes (serial number,
+disk encryption, OS version, hostname, ...) to the Google Workspace
+admin console.
+
+install.sh installs it on Fedora Workstation and Fedora Atomic (Silverblue,
+Kinoite) and wires it to whichever Google Chrome is present: the native RPM
+or the Flatpak. Only Google Chrome is supported, not Chromium or Firefox.
+Google's binaries are proprietary and are not redistributed here: the script
+downloads Google's Debian package, checks its sha256 and extracts it.
+
+Run as your normal user; sudo is requested only for the system-wide steps.
+
+  ./install.sh --dry-run   # show what would be done, change nothing
+  ./install.sh             # install or upgrade
+  ./install.sh --check     # verify the installation; exits 1 on problems
+
+Other options: --spawn (Flatpak fallback, see below) and --help.
+
+Autodetection
+-------------
+
+- Platform: /etc/os-release must report Fedora. Workstation vs Atomic is
+  detected through /run/ostree-booted. Installing from inside a container
+  (Toolbx) is refused; run it on the host. On Atomic, /opt is a symlink to
+  /var/opt and /etc is writable, so the install survives ostree upgrades.
+- Native Chrome: google-chrome or google-chrome-stable in PATH, or
+  /opt/google/chrome/google-chrome. Its native messaging manifest is installed
+  in /etc/opt/chrome/native-messaging-hosts/.
+- Flatpak Chrome: com.google.Chrome installed (flatpak info). The per-user
+  manifest is written and the Flatpak permission is applied. Chrome Beta,
+  Dev, Unstable and Chromium are not configured.
+- Rerun install.sh if you install Chrome or Flatpak Chrome after the helper.
+
+What install.sh does
+--------------------
+
+1. Downloads endpoint-verification_1765828494702-842239260_amd64.deb into
+   this directory if it is missing, and verifies its sha256. A file with a
+   wrong hash is rejected.
+2. Extracts the .deb without needing binutils' ar, and patches
+   device_state.sh (see Notes). The upstream script is first checked against
+   the sha256 the patches were written for, so a changed .deb is not patched
+   silently.
+3. Requests sudo once and installs apihelper, the patched device_state.sh,
+   ev-flatpak-setup, ev-sysfs-overlay and a reference manifest under
+   /opt/google/endpoint-verification. An existing var/lib/device_attrs is
+   replaced when the service runs, not deleted beforehand.
+4. Native Chrome detected: installs the manifest in
+   /etc/opt/chrome/native-messaging-hosts/.
+5. Installs the systemd unit from the .deb as
+   /etc/systemd/system/endpoint-verification.service, enables it and starts
+   it. It runs device_state.sh init as root at boot, storing the serial
+   number and disk encryption state in var/lib/device_attrs; install.sh
+   makes that file mode 0644. The unit runs the script through /bin/sh with
+   the redirect inside the command so systemd itself does not execute or
+   open files under /opt on SELinux-enforcing hosts.
+   It also installs endpoint-verification-sysfs.service, a oneshot unit
+   ordered before the display manager. When a dm-crypt device backs the
+   system and Chrome's diskEncrypted probe would fail (root device major 0,
+   which is the case on btrfs subvolumes, composefs and inside the Flatpak
+   Chrome sandbox), it mounts an overlayfs on /sys/dev/block adding a single
+   0:0 symlink to that dm-crypt device (see Notes) and unmounts it on stop.
+6. Flatpak Chrome detected: runs ev-flatpak-setup and applies
+   flatpak override --user --filesystem=/opt/google/endpoint-verification:ro.
+
+Where restorecon exists it is run on the install prefix.
+
+--check verifies the installed files, the patched device_state.sh, the systemd
+unit (installed, enabled, active), the sysfs overlay unit (installed, enabled,
+active) and that Chrome's diskEncrypted probe resolves the crypt uuid,
+the native Chrome manifest when native Chrome is detected, device_attrs, and
+the Flatpak manifest and permission when com.google.Chrome is installed. It
+also runs device_state.sh as your user and checks that its output contains
+serial_number and disk_encrypted, and that disk_encrypted is ENABLED or
+DISABLED. Missing or broken items are reported as [FAIL] and the script exits 1.
+
+ev-check.sh (in this repository, not installed) is a read-only diagnostic that
+needs no sudo: it checks ownership and permissions of the installed files,
+the patches, device_state.sh output, both systemd units, the /sys/dev/block
+overlay (including that every kernel block device is still visible and only
+0:0 was added), the Chrome manifests and Flatpak permission, the probe inside
+the Flatpak sandbox and SELinux state. Exits 1 on failures.
+
+  ./ev-check.sh
+
+Restart Chrome after installing; apihelper caches the device_state.sh output
+for the lifetime of its process.
+
+Flatpak Chrome
+--------------
+
+The default sandbox mode needs only read-only access to the install prefix.
+If Chrome cannot start the helper, the fallback runs it on the host through
+flatpak-spawn and needs the much broader org.freedesktop.Flatpak permission,
+which lets anything inside the Chrome sandbox run commands on the host:
+
+  ./install.sh --spawn
+
+To undo the Flatpak side: ev-flatpak-setup --remove, then flatpak override
+--user --reset com.google.Chrome (note that this drops every user override
+for Chrome, not only the one added here). Restart Chrome, install the
+Endpoint Verification extension from the Chrome Web Store and click "Sync Now".
+If you switch from --spawn back to the default mode, the old
+org.freedesktop.Flatpak permission stays until you reset the overrides.
+
+Patched extension (optional)
+----------------------------
+
+Endpoint Verification 1.140.0 takes osVersion and diskEncrypted from Chrome's
+chrome.enterprise.reportingPrivate.getDeviceInfo before asking the native
+helper. On Flatpak Chrome that makes osVersion the runtime version (26.08);
+diskEncrypted is handled by the sysfs overlay (see Notes). patch-extension.sh
+builds an unpacked copy with those two fields forced to the native helper
+while preserving the original extension ID:
+
+  ./patch-extension.sh
+
+It downloads the CRX (or takes --crx FILE), patches one line of
+background_service_worker.js, adds the original public key to manifest.json
+and writes the extension to the XDG download directory (or -o DIR). Load it
+with chrome://extensions -> Developer mode -> Load unpacked after uninstalling
+the Web Store copy. Native messaging allowed_origins and the
+enterprise.reportingPrivate allowlist keep matching because the ID is
+preserved. Developer-mode unpacked extensions are not blocked by
+BlockExternalExtensions or ExtensionUnpublishedAvailability; if the extension
+is force-installed by policy, remove it from the force-install list first.
+
+Notes
+-----
+
+- Google only supports Debian and Ubuntu. No RPM is built, so dnf and
+  rpm-ostree do not track these files; they live in /opt and /etc and survive
+  Atomic upgrades through /var/opt and /etc. Patches applied to
+  device_state.sh:
+  - os_version: reads /etc/os-release, or /run/host/os-release inside a
+    Flatpak sandbox, and accepts *fedora* alongside Debian/Ubuntu.
+  - Defaults for variables the script would otherwise print unset under
+    "set -u" (no ufw.conf, unreadable serial, ...).
+  - Absolute paths adjusted for Fedora: /usr/bin/udevadm, and
+    /usr/bin/xfconf-query added.
+  - disk_encrypted: upstream derives the root device major from stat / and
+    looks it up in lsblk; on btrfs, Fedora's default root filesystem, that
+    major is 0 and upstream reports UNKNOWN. The patch reads a block device
+    backing the system from /proc/mounts (/ first, then /var, /etc, /home,
+    /sysroot, which covers Fedora Atomic with composefs where / is not a block
+    device) and checks it and its parents with lsblk -s for dm-crypt (LUKS,
+    and LVM on LUKS).
+  - os_firewall stays empty: upstream only reads ufw.conf, which Fedora does
+    not have.
+  - mac_addresses: drop empty lines as well as 00:00:00:00:00:00; interfaces
+    such as WireGuard expose an empty address file, which upstream sent as an
+    empty string entry in deviceMacAddresses.
+  - screen_lock_secured and desktop_env: GNOME/Cinnamon via gsettings/dconf
+    (upstream); KDE via kreadconfig6/kreadconfig5 (kscreenlockerrc
+    [Daemon] Autolock); XFCE via xfconf-query (xfce4-screensaver saver and
+    lock both enabled); i3 and sway by grepping the config for a locker.
+    Unknown sessions report UNKNOWN and an empty desktop_env. Inside the
+    Chrome Flatpak sandbox the runtime has no kreadconfig6/xfconf-query and
+    the host's ~/.config is not visible, so screen_lock_secured reports
+    UNKNOWN there; use --spawn if that attribute is needed with Flatpak.
+- device_state.sh uses absolute tool paths; install.sh warns about any that
+  are missing on this machine (for example xfconf-query on a GNOME-only
+  install, which only affects XFCE lock detection).
+- Known Chrome limitation and the /sys/dev/block overlay: Endpoint
+  Verification 1.140.0 fills ChromeDeviceInfoProvider from Chrome's own
+  chrome.enterprise.reportingPrivate.getDeviceInfo first and only falls back
+  to the native helper for fields Chrome returns empty (deviceSerialNumber,
+  mtlsCertificateFingerprints). Chrome's GetDiskEncrypted()
+  (components/device_signals/core/common/linux/platform_utils_linux.cc) takes
+  major(stat("/").st_dev) and reads /sys/dev/block/<major>:0/dm/uuid, reporting
+  ENABLED only when that file starts with "crypt-". On btrfs subvolumes
+  (Fedora's default / and /home) and composefs the root major is 0, and inside
+  the Flatpak Chrome sandbox / is a tmpfs (major 0 as well), so Chrome looks
+  for /sys/dev/block/0:0, finds nothing and reports DISABLED even though
+  device_state.sh and --check report ENABLED.
+  endpoint-verification-sysfs.service fixes this: ev-sysfs-overlay overlays
+  /sys/dev/block with one extra symlink, 0:0, pointing to the dm-crypt device
+  that backs the system (found with the same /proc/mounts + lsblk -s lookup as
+  device_state.sh), so Chrome's probe resolves the crypt uuid and reports
+  ENABLED. Everything else in /sys/dev/block stays visible through the
+  overlay. It only acts when a dm-crypt device backs the system and the root
+  major is 0 or Flatpak Chrome is installed; otherwise it does nothing.
+  Chrome's Linux implementation still reads osVersion from /etc/os-release in
+  its own namespace (for Flatpak Chrome that is the org.freedesktop.Platform
+  runtime, e.g. 26.08, not the host Fedora 45); that needs patch-extension.sh.
+  The overlay can be applied, removed or checked by hand:
+  sudo /opt/google/endpoint-verification/bin/ev-sysfs-overlay apply|remove|check.
+  It lives in /var/lib/endpoint-verification-overlay and is recreated at boot.
+  The helper itself can still be checked with ./ev-apihelper-request.sh.
+- Updating to a newer .deb: update DEBVER, DEBSHA256, DEBURL and STATE_SHA256
+  in install.sh, then check ./install.sh --dry-run and the patches.
+- Migrating from the old Slackware package: its files under /opt are replaced
+  in place. Remove the rc.local lines that README told you to add and remove
+  the old package entry (removepkg) so the package database does not keep it.
+- Removing manually:
+
+    systemctl disable --now endpoint-verification.service
+    sudo rm /etc/systemd/system/endpoint-verification.service
+    sudo systemctl disable --now endpoint-verification-sysfs.service
+    sudo rm /etc/systemd/system/endpoint-verification-sysfs.service
+    sudo rm -rf /opt/google/endpoint-verification
+    sudo rm -f /etc/opt/chrome/native-messaging-hosts/com.google.endpoint_verification.api_helper.json
+    sudo rm -rf /var/lib/endpoint-verification-overlay
+    sudo systemctl daemon-reload
+
+  and for Flatpak Chrome:
+
+    ~/.var/app/com.google.Chrome/... ev-flatpak-setup --remove
+    flatpak override --user --reset com.google.Chrome
+
+Files: install.sh, device_state-screenlock.sh,
+device_state-disk-encrypted.sh, device_state-desktop-env.sh,
+ev-flatpak-setup.sh, ev-sysfs-overlay.sh, endpoint-verification-sysfs.service,
+ev-apihelper-request.sh, ev-check.sh, patch-extension.sh.

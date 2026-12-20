@@ -1,0 +1,15 @@
+[Unit]
+Description=Endpoint Verification sysfs overlay for Chrome disk encryption detection
+Documentation=https://issues.chromium.org/issues/520003841
+ConditionPathExists=/sys/dev/block
+After=local-fs.target
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'exec /opt/google/endpoint-verification/bin/ev-sysfs-overlay apply'
+ExecStop=/bin/sh -c 'exec /opt/google/endpoint-verification/bin/ev-sysfs-overlay remove'
+
+[Install]
+WantedBy=multi-user.target
